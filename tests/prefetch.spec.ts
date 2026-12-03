@@ -723,6 +723,91 @@ test.describe('tags', () => {
     await expect(requests.requests.length).toBe(0)
   })
 
+  test('keeps prefetches that land before a tag flush and drops late landings after it', async ({ page }) => {
+    test.setTimeout(30_000)
+
+    const staleLastLoaded = 1_700_000_000_000
+
+    // Before the flush: the prefetch lands normally, is written to the cache, and the visit hits it.
+    await page.goto('prefetch/tags/1')
+
+    const earlyPrefetch = page.waitForResponse('**/prefetch/tags/2')
+    await page.getByRole('link', { name: 'User Page 2' }).hover()
+    await earlyPrefetch
+    await page.waitForTimeout(100)
+
+    requests.listen(page)
+    await page.getByRole('link', { name: 'User Page 2' }).click()
+    await isTagsPage(page, 2)
+    await expect(requests.requests.length).toBe(0)
+
+    // A full page load gives the late-landing phase an empty in-memory cache.
+    await page.goto('prefetch/tags/1')
+    await expect(page.getByText('This is tags page 1')).toBeVisible()
+
+    let releaseLatePrefetch: () => void = () => {}
+    const latePrefetchGate = new Promise<void>((resolve) => {
+      releaseLatePrefetch = resolve
+    })
+
+    let latePrefetchStarted: () => void = () => {}
+    const latePrefetchStartedPromise = new Promise<void>((resolve) => {
+      latePrefetchStarted = resolve
+    })
+
+    let staleLatePrefetchServed = false
+
+    // Hold only the prefetch request; real visits (no Purpose: prefetch header) pass through.
+    await page.route('**/prefetch/tags/2', async (route) => {
+      const isPrefetch = route.request().headers().purpose === 'prefetch'
+
+      // Only the request already in flight when the flush happens is answered with the
+      // held stale response. Prefetches/visits started after the flush hit the real server.
+      if (!isPrefetch || staleLatePrefetchServed) {
+        return route.continue()
+      }
+
+      staleLatePrefetchServed = true
+      latePrefetchStarted()
+      await latePrefetchGate
+
+      // Simulate the stale response the in-flight prefetch produced before the tag flush.
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'X-Inertia': 'true' },
+        body: JSON.stringify({
+          component: 'Prefetch/Tags',
+          props: { pageNumber: 2, lastLoaded: staleLastLoaded, propType: 'array' },
+          url: '/prefetch/tags/2',
+          version: null,
+        }),
+      })
+    })
+
+    const latePrefetchResponse = page.waitForResponse('**/prefetch/tags/2')
+
+    await page.getByRole('link', { name: 'User Page 2' }).hover()
+    await latePrefetchStartedPromise
+
+    // The flush immediately removes landed entries, but this prefetch is still on the wire.
+    await page.getByRole('button', { name: 'Flush User Tags' }).click()
+
+    releaseLatePrefetch()
+    await latePrefetchResponse
+    // Let the prefetch settle through its landing (and version comparison) before visiting.
+    await page.waitForTimeout(300)
+
+    requests.listen(page)
+    await page.getByRole('link', { name: 'User Page 2' }).click()
+    await isTagsPage(page, 2)
+
+    // The late stale response must not have been cached: the click triggers a fresh visit...
+    await expect(requests.requests.length).toBeGreaterThanOrEqual(1)
+    // ...and the page renders the freshly loaded timestamp, not the held stale value.
+    await expect(page.locator('#last-loaded')).not.toHaveText(String(staleLastLoaded))
+  })
+
   const cacheTagPropTypes = ['string', 'array']
 
   cacheTagPropTypes.forEach((propType) => {

@@ -21,6 +21,9 @@ class PrefetchedRequests {
   protected cached: PrefetchedResponse[] = []
   protected inFlightRequests: InFlightPrefetch[] = []
   protected removalTimers: PrefetchRemovalTimer[] = []
+  // Monotonic version for cache-tag invalidations, kept outside of the cache entries
+  // so a flush that lands while a prefetch is still on the wire is not lost.
+  protected cacheTagsVersion = 0
   protected currentUse: {
     id: string
     async: boolean
@@ -47,6 +50,8 @@ class PrefetchedRequests {
 
     const [stale, prefetchExpiresIn] = this.extractStaleValues(cacheFor)
     let cancelled = false
+    const tags = Array.isArray(cacheTags) ? cacheTags : [cacheTags]
+    const cacheTagsVersionSnapshot = this.cacheTagsVersion
 
     const promise = new Promise<Response>((resolve, reject) => {
       sendFunc({
@@ -88,22 +93,28 @@ class PrefetchedRequests {
 
       currentPage.mergeOncePropsIntoResponse(pageResponse)
 
-      this.cached.push({
-        params: { ...params },
-        staleTimestamp: Date.now() + stale,
-        expiresAt: Date.now() + prefetchExpiresIn,
-        response: promise,
-        singleUse: prefetchExpiresIn === 0,
-        timestamp: Date.now(),
-        inFlight: false,
-        tags: Array.isArray(cacheTags) ? cacheTags : [cacheTags],
-      })
+      // If a tag flush happened while this request was in flight the version has moved.
+      // The response still resolves for the visit waiting on it, but it must not be
+      // written to the cache, otherwise the late prefetch would resurrect stale data.
+      if (this.cacheTagsVersion === cacheTagsVersionSnapshot) {
+        this.cached.push({
+          params: { ...params },
+          staleTimestamp: Date.now() + stale,
+          expiresAt: Date.now() + prefetchExpiresIn,
+          response: promise,
+          singleUse: prefetchExpiresIn === 0,
+          timestamp: Date.now(),
+          inFlight: false,
+          tags,
+        })
 
-      const oncePropExpiresIn = this.getShortestOncePropTtl(pageResponse)
-      this.scheduleForRemoval(
-        params,
-        oncePropExpiresIn ? Math.min(prefetchExpiresIn, oncePropExpiresIn) : prefetchExpiresIn,
-      )
+        const oncePropExpiresIn = this.getShortestOncePropTtl(pageResponse)
+        this.scheduleForRemoval(
+          params,
+          oncePropExpiresIn ? Math.min(prefetchExpiresIn, oncePropExpiresIn) : prefetchExpiresIn,
+        )
+      }
+
       this.removeFromInFlight(params.id)
 
       response.handlePrefetch()
@@ -139,6 +150,12 @@ class PrefetchedRequests {
   }
 
   public removeByTags(tags: string[]): void {
+    if (tags.length === 0) {
+      return
+    }
+
+    this.cacheTagsVersion += 1
+
     this.cached = this.cached.filter((prefetched) => {
       return !prefetched.tags.some((tag) => tags.includes(tag))
     })
