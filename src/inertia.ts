@@ -354,7 +354,8 @@ export class Inertia<Pages> extends Macroable {
         this.ctx.containerResolver,
         now,
         resetProps,
-        requestInfo.mergeIntent
+        requestInfo.mergeIntent,
+        this.config.partialReloads ?? {}
       )
 
       /**

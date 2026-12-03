@@ -51,6 +51,7 @@ We use the [MADR](https://adr.github.io/madr/) format. See
 | 0022 | [Shared props tracking](0022-shared-props-tracking.md)                             | Accepted |
 | 0023 | [Top-level-only prop resolution is permanent](0023-top-level-only-prop-resolution-permanent.md) | Accepted |
 | 0024 | [No Precognition support](0024-no-precognition-support.md)                         | Accepted |
+| 0026 | [Bounded partial-reload scheduling](0026-bounded-partial-reload-scheduling.md)     | Accepted |
 
 ## Proposed (planned protocol features)
 

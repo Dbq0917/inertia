@@ -298,6 +298,15 @@ export type DeferProp<T extends UnPackedPageProps> = {
    * loading state. The error is reported out of band (see {@link RescueListener}).
    */
   rescue: boolean
+  /**
+   * Per-prop wait ceiling for the partial reload, in milliseconds or a
+   * duration string. When the prop has not settled in time, the response
+   * closes it out as a placeholder: the prop is omitted, its path is reported
+   * through `rescuedProps`, and the slow call keeps running in the background.
+   * `undefined` falls back to the group/global `partialReloads.timeout`;
+   * `false` opts this prop out of any configured ceiling.
+   */
+  timeout?: number | string | false
   /** Function that computes the prop value when requested */
   compute: () => AsyncOrSync<T>
   /** Creates a mergeable version of this deferred prop */
@@ -322,6 +331,11 @@ export type DeferOptions = {
    * report its path via `rescuedProps`. Defaults to `false`.
    */
   rescue?: boolean
+  /**
+   * Per-prop wait ceiling for the partial reload. Overrides the group/global
+   * `partialReloads.timeout`; pass `false` to opt this prop out of a ceiling.
+   */
+  timeout?: number | string | false
 }
 
 /**
@@ -525,8 +539,65 @@ export type UnpackEntry =
        * key is recorded in `rescuedProps`. Set only for rescuable deferred props.
        */
       rescue?: boolean
+      /**
+       * Wait ceiling for this entry, carried by deferred props. `undefined`
+       * falls back to the group/global timeout; `false` disables the ceiling
+       * for this entry even when one is configured globally.
+       */
+      timeout?: number | string | false
     }
   | { key: string; scroll: ScrollProp<any, boolean> }
+
+/**
+ * Resolution knobs shared by every prop of a single partial-reload group. One
+ * scheduler instance services one group request, so the queue and the
+ * concurrency window are reused across all the panels the group batches.
+ */
+export type PropResolutionConfig = {
+  /**
+   * Size of the concurrency window: at most this many props resolve at once;
+   * the rest wait in the group's queue for a slot. Defaults to `Infinity`,
+   * which keeps the historical unbounded behavior.
+   */
+  concurrency?: number
+  /**
+   * Per-prop wait ceiling in milliseconds (or a duration string). A prop that
+   * has not settled in time closes out as a placeholder. `undefined` (or
+   * `false`) means props may wait indefinitely.
+   */
+  timeout?: number | string | false
+}
+
+/**
+ * Normalized, runtime-ready version of {@link PropResolutionConfig}. Durations
+ * are resolved to milliseconds and the concurrency window is clamped to a
+ * positive integer.
+ */
+export type ResolvedPropResolutionConfig = {
+  concurrency: number
+  timeout: number | undefined
+}
+
+/**
+ * A unit of work handed to the scheduler: the prop path, an optional per-prop
+ * wait ceiling (which wins over the group default), and the callback performing
+ * the actual resolution.
+ */
+export type ScheduledTask<T = unknown> = {
+  key: string
+  timeout?: number | string | false
+  run: () => Promise<T>
+}
+
+/**
+ * Outcome of a scheduled task. `timedOut` marks the placeholder close-out: the
+ * reason is then a `PropTimeoutError`, the task's late result is ignored, and
+ * the key must be recorded exactly once.
+ */
+export type ScheduledResult<T = unknown> =
+  | { key: string; status: 'fulfilled'; value: T; timedOut: false }
+  | { key: string; status: 'rejected'; reason: unknown; timedOut: false }
+  | { key: string; status: 'rejected'; reason: unknown; timedOut: true }
 
 /**
  * Predicate that resolves to `true` when a prop value may be absent on the
@@ -714,6 +785,27 @@ export type InertiaConfig = {
      * the bundle in production.
      */
     entrypoint: string
+  }
+  /**
+   * Bounds how a partial reload resolves its deferred panels. One request
+   * queue and one concurrency window are reused per group request, and every
+   * panel gets a wait ceiling beyond which it closes out as a placeholder
+   * (omitted from `props`, reported via `rescuedProps`) instead of stalling
+   * the panels that already resolved.
+   */
+  partialReloads?: {
+    /**
+     * Maximum number of props resolving concurrently within one partial
+     * request; further props wait in the queue. Defaults to `Infinity`
+     * (unbounded, the historical behavior).
+     */
+    concurrency?: number
+    /**
+     * Default per-prop wait ceiling in milliseconds or a duration string.
+     * Defaults to no ceiling; individual props may override it through
+     * `defer(fn, { timeout })`, including opting out with `false`.
+     */
+    timeout?: number | string | false
   }
 }
 

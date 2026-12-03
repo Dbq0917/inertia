@@ -13,6 +13,7 @@ import { type JSONDataTypes } from '@adonisjs/core/types/transformers'
 import { BaseSerializer, type Paginator } from '@adonisjs/core/transformers'
 
 import debug from './debug.ts'
+import { PropResolutionScheduler } from './prop_scheduler.ts'
 import {
   ONCE_PROP,
   ALWAYS_PROP,
@@ -40,6 +41,7 @@ import {
   type OptionalProp,
   type MergeableProp,
   type ComponentProps,
+  type PropResolutionConfig,
   type ScrollMetaData,
   type UnPackedPageProps,
   type ScrollPropsProvider,
@@ -76,6 +78,9 @@ function isObject(value: unknown): value is Record<PropertyKey, any> {
  * @param options - A group name string, or `{ group, rescue }`. Pass
  *   `{ rescue: true }` to catch resolution errors, omit the prop, and report its
  *   path via `rescuedProps` so the client can render the `<Deferred>` rescue slot.
+ *   Pass `{ timeout }` to cap how long the partial reload waits for the prop;
+ *   a prop past its ceiling closes out as a placeholder (omitted and reported
+ *   via `rescuedProps`) without stalling the rest of the group.
  * @returns A deferred prop object with compute and merge capabilities
  *
  * @example
@@ -93,18 +98,25 @@ function isObject(value: unknown): value is Record<PropertyKey, any> {
  *
  * // Rescue resolution failures instead of erroring the whole reload
  * const permissions = defer(() => Permission.all(), { rescue: true })
+ *
+ * // Give a slow panel a 2s wait ceiling on the partial reload
+ * const orders = defer(() => loadOrders(), { timeout: '2s' })
  * ```
  */
 export function defer<T extends UnPackedPageProps>(
   fn: () => AsyncOrSync<T>,
   groupOrOptions: string | DeferOptions = {}
 ): DeferProp<T> {
-  const { group = 'default', rescue = false } =
-    typeof groupOrOptions === 'string' ? { group: groupOrOptions } : groupOrOptions
+  const {
+    group = 'default',
+    rescue = false,
+    timeout,
+  } = typeof groupOrOptions === 'string' ? { group: groupOrOptions } : groupOrOptions
 
   return {
     group,
     rescue,
+    timeout,
     compute: fn,
     merge() {
       return merge(this)
@@ -927,7 +939,13 @@ export async function buildPartialRequestProps(
    */
   now: number = Date.now(),
   resetProps: Set<string> = new Set(),
-  mergeIntent: 'append' | 'prepend' = 'append'
+  mergeIntent: 'append' | 'prepend' = 'append',
+  /**
+   * Group-level resolution bounds: one queue/concurrency window for every prop
+   * in this partial request and the default per-prop wait ceiling. Defaults to
+   * the historical unbounded, no-timeout behavior.
+   */
+  resolution: PropResolutionConfig = {}
 ) {
   const mergeProps: string[] = []
   const deepMergeProps: string[] = []
@@ -979,7 +997,12 @@ export async function buildPartialRequestProps(
        * Unpack deferred prop
        */
       if (isDeferredProp(value)) {
-        unpackedValues.push({ key, value: value.compute, rescue: value.rescue })
+        unpackedValues.push({
+          key,
+          value: value.compute,
+          rescue: value.rescue,
+          timeout: value.timeout,
+        })
         return
       }
 
@@ -1038,7 +1061,12 @@ export async function buildPartialRequestProps(
          * Unpack deferred mergeable prop
          */
         if (isObject(value.value) && isDeferredProp(value.value)) {
-          unpackedValues.push({ key, value: value.value.compute, rescue: value.value.rescue })
+          unpackedValues.push({
+            key,
+            value: value.value.compute,
+            rescue: value.value.rescue,
+            timeout: value.value.timeout,
+          })
         } else {
           unpackedValues.push({ key, value: value.value })
         }
@@ -1074,58 +1102,101 @@ export async function buildPartialRequestProps(
     classify(key, value)
   }
 
-  await Promise.all(
-    unpackedValues.map(async (entry) => {
+  /**
+   * Every panel of this partial request goes through one scheduler: a single
+   * FIFO queue feeds a single concurrency window, and each task gets a wait
+   * ceiling. A task past its ceiling settles immediately as a placeholder, so
+   * the slow panel neither blocks the window nor holds back data that already
+   * came back; its late settlement is discarded by the scheduler.
+   */
+  const scheduler = new PropResolutionScheduler(resolution)
+  const results = await scheduler.run(
+    unpackedValues.map((entry) => {
       /**
        * Scroll props resolve their value and pagination cursor together: invoke
-       * the value callback once, then compute the cursor via the prop's provider
-       * (the paginator-aware default unless an explicit one was supplied).
+       * the value callback once, then compute the cursor via the prop's
+       * provider (the paginator-aware default unless an explicit one was
+       * supplied). Only deferred scroll props carry a wait ceiling.
        */
       if ('scroll' in entry) {
         const { key, scroll: scrollProp } = entry
-        let raw: any = scrollProp.value
-        if (typeof raw === 'function') {
-          raw = await raw()
-        }
+        return {
+          key,
+          run: async () => {
+            let raw: any = scrollProp.value
+            if (typeof raw === 'function') {
+              raw = await raw()
+            }
 
-        const cursor = await scrollProp.provider(raw)
-        newProps[key] = await unpackPropValue(raw, containerResolver)
-        scrollProps[key] = { ...cursor, reset: resetProps.has(key) }
-        return
+            const cursor = await scrollProp.provider(raw)
+            const jsonValue = await unpackPropValue(raw, containerResolver)
+            return () => {
+              newProps[key] = jsonValue
+              scrollProps[key] = { ...cursor, reset: resetProps.has(key) }
+            }
+          },
+        }
       }
 
-      const { key, value, rescue } = entry
+      const { key, value, rescue, timeout } = entry
+      return {
+        key,
+        timeout,
+        run: async () => {
+          /**
+           * A rescuable deferred prop swallows a resolution error inside the
+           * task and records it, mirroring the previous try/catch behavior.
+           */
+          if (rescue) {
+            try {
+              const resolved = typeof value === 'function' ? await value() : value
+              const jsonValue = await unpackPropValue(resolved, containerResolver)
+              return () => {
+                newProps[key] = jsonValue
+              }
+            } catch (error) {
+              return () => {
+                rescuedProps.push(key)
+                rescuedErrors.push({ prop: key, error })
+              }
+            }
+          }
 
-      /**
-       * A rescuable deferred prop swallows a resolution error: the value is
-       * omitted from `props` (never emitted as `null`), the path is recorded in
-       * `rescuedProps`, and the error is collected for out-of-band reporting so
-       * it never propagates into the response pipeline.
-       */
-      if (rescue) {
-        try {
           const resolved = typeof value === 'function' ? await value() : value
-          newProps[key] = await unpackPropValue(resolved, containerResolver)
-        } catch (error) {
-          rescuedProps.push(key)
-          rescuedErrors.push({ prop: key, error })
-        }
-        return
-      }
-
-      if (typeof value === 'function') {
-        return Promise.resolve(value())
-          .then((r) => unpackPropValue(r, containerResolver))
-          .then((jsonValue) => {
+          const jsonValue = await unpackPropValue(resolved, containerResolver)
+          return () => {
             newProps[key] = jsonValue
-          })
-      } else {
-        return unpackPropValue(value, containerResolver).then((jsonValue) => {
-          newProps[key] = jsonValue
-        })
+          }
+        },
       }
     })
   )
+
+  for (const result of results) {
+    if (result.status === 'fulfilled') {
+      result.value()
+      continue
+    }
+
+    /**
+     * A wait-ceiling timeout always closes out as a placeholder: the prop is
+     * omitted from `props` (never emitted as `null`) and its path is reported
+     * through `rescuedProps` exactly once — the scheduler already swallowed
+     * the task's late settlement, so a slow panel can never be recorded twice.
+     */
+    if (result.timedOut) {
+      rescuedProps.push(result.key)
+      rescuedErrors.push({ prop: result.key, error: result.reason })
+      continue
+    }
+
+    /**
+     * Non-rescuable rejections keep their historical semantics and fail the
+     * whole partial reload. Rescuable errors never reach here: they were
+     * converted into fulfillment effects inside the task.
+     */
+    throw result.reason
+  }
 
   return {
     props: newProps,
