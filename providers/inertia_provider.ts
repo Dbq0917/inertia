@@ -88,6 +88,12 @@ export default class InertiaProvider {
   constructor(protected app: ApplicationService) {}
 
   /**
+   * The shared manager created by the container singleton, retained so the
+   * shutdown hook can release the SSR render pool.
+   */
+  #manager?: InertiaManager
+
+  /**
    * Registers the Inertia Edge.js plugin when Edge.js is available
    *
    * This method conditionally registers the Edge plugin that provides
@@ -123,8 +129,17 @@ export default class InertiaProvider {
     this.app.container.singleton(InertiaManager, async (resolver) => {
       const config = this.app.config.get<InertiaConfig>('inertia', {})
       const vite = await resolver.make('vite')
-      return new InertiaManager(config, vite)
+      this.#manager = new InertiaManager(config, vite)
+      return this.#manager
     })
+  }
+
+  /**
+   * Gracefully closes the shared SSR render pool when the application stops,
+   * rejecting queued renders and releasing pool bookkeeping.
+   */
+  async shutdown() {
+    await this.#manager?.shutdown()
   }
 
   /**

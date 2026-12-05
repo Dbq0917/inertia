@@ -27,6 +27,7 @@ import { type IncomingMessage, type ServerResponse, createServer } from 'node:ht
 import { defineConfig } from '../src/define_config.ts'
 import { edgePluginInertia } from '../src/plugins/edge/plugin.js'
 import { inertiaApiClient } from '../src/plugins/japa/api_client.js'
+import type { SsrRenderSnapshot } from '../src/types.ts'
 
 export const BASE_URL = new URL('./tmp/', import.meta.url)
 
@@ -274,3 +275,55 @@ export const setupFakeAdonisProject = test.macro(async ($test) => {
     ),
   ])
 })
+
+/**
+ * A deferred promise with externally controlled resolve/reject, used by the
+ * SSR resilience tests to hold a render task until the test releases it.
+ */
+export function createDeferred<T>(): {
+  promise: Promise<T>
+  resolve: (value: T) => void
+  reject: (error: unknown) => void
+} {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
+/**
+ * Minimal Vite double exposing only `loadServerModule`, the single Vite API
+ * the `ServerRenderer` relies on.
+ */
+export function createFakeSsrVite(
+  render: (page: any) => Promise<SsrRenderSnapshot> | SsrRenderSnapshot
+): Vite {
+  return {
+    loadServerModule: async () => ({ default: (page: any) => render(page) }),
+  } as unknown as Vite
+}
+
+/**
+ * Builds a minimal Inertia page object for SSR renderer tests.
+ */
+export function createSsrPageObject(overrides: Record<string, unknown> = {}) {
+  return {
+    component: 'reports/index',
+    props: { range: '7d' },
+    url: '/reports?range=7d',
+    version: 'build-1',
+    ...overrides,
+  }
+}
+
+/**
+ * A valid SSR snapshot used as the known-good archived result in the SSR
+ * resilience tests.
+ */
+export const ssrGoodResult: SsrRenderSnapshot = {
+  head: ['<title>Reports</title>'],
+  body: '<div id="app">report</div>',
+}

@@ -670,6 +670,200 @@ export type AsPageProps<Props extends ComponentProps> = Prettify<
 export type AssetsVersion = string | number | undefined
 
 /**
+ * Circuit state of the SSR render pool.
+ *
+ * - `closed`: renders flow normally through the concurrency window.
+ * - `open`: the renderer failed `failureThreshold` times in a row, so new
+ *   renders are rejected fast instead of piling onto a dead renderer.
+ * - `half-open`: the cooldown elapsed and exactly one probe render is allowed
+ *   through; every other admission is rejected until the probe settles.
+ */
+export type SsrCircuitState = 'closed' | 'open' | 'half-open'
+
+/**
+ * Configuration for the bounded SSR render pool. Every bound has a safe
+ * default so the protection is active without an explicit opt-in.
+ */
+export type SsrRenderPoolConfig = {
+  /**
+   * Maximum number of renders executed concurrently. Additional requests wait
+   * in the FIFO queue. Defaults to `4`.
+   */
+  concurrency?: number
+
+  /**
+   * Maximum number of requests allowed to wait in the FIFO queue once all
+   * concurrency slots are busy. Requests beyond the bound are rejected instead
+   * of growing the queue without limit. Defaults to `100`.
+   */
+  maxQueue?: number
+
+  /**
+   * Wait ceiling for a single render, in milliseconds or a duration string
+   * (`'5s'`, `'250ms'`). A render that does not settle in time closes out as a
+   * timeout and frees its slot immediately; the underlying work keeps running
+   * detached and its late settlement is discarded. Use `false` to disable the
+   * ceiling. Defaults to `10000` (10s).
+   */
+  timeout?: number | string | false
+
+  /**
+   * Number of consecutive render failures (including timeouts) that opens
+   * the circuit and temporarily detaches the renderer. Defaults to `3`.
+   */
+  failureThreshold?: number
+
+  /**
+   * How long the circuit stays open before a single probe render is admitted,
+   * in milliseconds or a duration string. Defaults to `10000` (10s).
+   */
+  cooldown?: number | string
+}
+
+/**
+ * Resolved pool configuration with every optional normalized to a number.
+ */
+export type ResolvedSsrRenderPoolConfig = {
+  concurrency: number
+  maxQueue: number
+  timeoutMs?: number
+  failureThreshold: number
+  cooldownMs: number
+}
+
+/**
+ * Point-in-time observability snapshot of the SSR render pool.
+ */
+export type SsrRenderPoolStats = {
+  state: SsrCircuitState
+  active: number
+  queued: number
+  consecutiveFailures: number
+  failureThreshold: number
+  probeInFlight: boolean
+  totalRenders: number
+  totalTimeouts: number
+  totalRejections: number
+}
+
+/**
+ * One queued render admission inside the pool.
+ */
+export type SsrPoolQueueEntry<T> = {
+  id: number
+  work: () => Promise<T>
+  resolve: (value: T | PromiseLike<T>) => void
+  reject: (reason?: unknown) => void
+  /**
+   * `true` for the single probe admitted while the circuit is half-open.
+   */
+  probe: boolean
+}
+
+/**
+ * The rendered SSR output cached as a fallback. Mirrors the contract of the
+ * SSR entrypoint (`RenderInertiaSsrApp`).
+ */
+export type SsrRenderSnapshot = {
+  head: string[]
+  body: string
+}
+
+/**
+ * Inputs used to derive an archive key. The three factors are exactly the
+ * identity of a renderable result: which page, which build of the package,
+ * and which parameters/props it was rendered with.
+ */
+export type SsrArchiveKeyInput = {
+  component: string
+  build: string | number
+  params: unknown
+}
+
+/**
+ * One archived previous render result.
+ */
+export type SsrArchiveEntry = {
+  key: string
+  component: string
+  build: string
+  /**
+   * Digest of the canonicalized render parameters.
+   */
+  digest: string
+  result: SsrRenderSnapshot
+  savedAt: number
+  expiresAt?: number
+}
+
+/**
+ * Configuration for the versioned previous-result archive.
+ */
+export type SsrResultArchiveConfig = {
+  /**
+   * Maximum number of archived entries. Once reached, the oldest entry is
+   * evicted. Defaults to `200`.
+   */
+  maxEntries?: number
+
+  /**
+   * Optional time-to-live for entries, in milliseconds or a duration string.
+   * Expired entries are removed on read. Defaults to no expiry (entries are
+   * bounded by `maxEntries` and build-scoped pruning). Use `false` to disable
+   * an inherited duration.
+   */
+  maxAge?: number | string | false
+}
+
+/**
+ * Resolved archive configuration.
+ */
+export type ResolvedSsrResultArchiveConfig = {
+  maxEntries: number
+  maxAgeMs?: number
+}
+
+/**
+ * Observability snapshot of the archive.
+ */
+export type SsrResultArchiveStats = {
+  size: number
+  maxEntries: number
+}
+
+/**
+ * Resilience settings for the server-side rendering path.
+ *
+ * Two cooperating layers protect the first screen:
+ * - `pool`: a bounded render pool with a concurrency window, a capped queue, a
+ *   per-render time limit and a circuit breaker that detaches a failing
+ *   renderer and admits a single probe after cooldown.
+ * - `cache`: an archive of the last successful result keyed by page, build
+ *   number and params digest, used as a fallback when a render is slow, fails
+ *   or the pool is shedding load.
+ *
+ * All values are optional and the layers ship with safe defaults that keep the
+ * guarantees active; set `cache.enabled: false` to disable the archive.
+ */
+export type SsrResilienceConfig = {
+  /**
+   * Bounds and circuit-breaker settings for the shared render pool.
+   */
+  pool?: SsrRenderPoolConfig
+
+  /**
+   * Settings for the versioned previous-result archive.
+   */
+  cache?: SsrResultArchiveConfig & {
+    /**
+     * Enable the previous-result archive. Defaults to `true`. When disabled,
+     * render failures propagate as before instead of serving a stale result.
+     */
+    enabled?: boolean
+  }
+}
+
+/**
  * Resolved configuration returned by the `defineConfig` helper
  * Contains all settings needed to configure Inertia.js integration
  */
@@ -714,6 +908,15 @@ export type InertiaConfig = {
      * the bundle in production.
      */
     entrypoint: string
+
+    /**
+     * Resilience layer for SSR: bounded render pool (concurrency window,
+     * capped queue, per-render timeout, circuit breaker with a single
+     * cooldown probe) plus a page/build/params-keyed archive of the last
+     * successful result used as a fallback. Defaults keep the protection
+     * active with conservative bounds.
+     */
+    resilience?: SsrResilienceConfig
   }
 }
 

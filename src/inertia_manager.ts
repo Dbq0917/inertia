@@ -87,4 +87,13 @@ export class InertiaManager {
       this.#resolveVersion
     )
   }
+
+  /**
+   * Releases the shared SSR renderer's bounded pool on graceful application
+   * shutdown. Queued renders are rejected so no work is left waiting on a
+   * process that is exiting.
+   */
+  async shutdown(): Promise<void> {
+    await this.#serverRenderer?.close()
+  }
 }

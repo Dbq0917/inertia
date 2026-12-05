@@ -857,6 +857,72 @@ test.group('Inertia | Ssr', () => {
     const result2 = await renderer.render(pageObject)
     assert.deepEqual(result2.body, 'before restart')
   }).timeout(30_000)
+
+  test('falls back to the archived previous render and never reuses another build', async ({
+    assert,
+  }) => {
+    const pageObject = {
+      component: 'reports/index',
+      props: { range: '7d' },
+      url: '/reports?range=7d',
+      version: 'build-1',
+    }
+
+    let renderImpl: (page: any) => Promise<{ head: string[]; body: string }> = async () => ({
+      head: ['<title>Reports</title>'],
+      body: 'previous-build-html',
+    })
+    const vite = {
+      loadServerModule: async () => ({ default: (page: any) => renderImpl(page) }),
+    } as any
+
+    const config = defineConfig({ ssr: { enabled: true, entrypoint: 'ssr.tsx' } })
+    const renderer = new ServerRenderer(config, vite)
+
+    /**
+     * The first successful render is archived under
+     * page + build number + params digest.
+     */
+    const first = await renderer.render(pageObject as any)
+    assert.equal(first.body, 'previous-build-html')
+
+    /**
+     * The render runtime dies while restarting; the identical
+     * page/build/params falls back to the archived previous result
+     * instead of white-screening.
+     */
+    renderImpl = async () => {
+      throw new Error('render process killed')
+    }
+    const fallback = await renderer.render(pageObject as any)
+    assert.equal(fallback.body, 'previous-build-html')
+
+    /**
+     * A new package reports build-2. The build-1 archive entry must
+     * not back the new page even though component and params match.
+     */
+    const newBuildPage = { ...pageObject, version: 'build-2' }
+    await assert.rejects(() => renderer.render(newBuildPage as any), 'render process killed')
+
+    /**
+     * Once build-2 renders successfully its entry is stored and the
+     * residual build-1 entry is purged. A later failure then falls
+     * back to build-2's own archived result.
+     */
+    renderImpl = async (page: any) => ({
+      head: ['<title>Reports v2</title>'],
+      body: `new-build-html-${page.version}`,
+    })
+    const refreshed = await renderer.render(newBuildPage as any)
+    assert.equal(refreshed.body, 'new-build-html-build-2')
+    assert.equal(renderer.getResilienceStats().archive.size, 1)
+
+    renderImpl = async () => {
+      throw new Error('render process killed again')
+    }
+    const fallbackNewBuild = await renderer.render(newBuildPage as any)
+    assert.equal(fallbackNewBuild.body, 'new-build-html-build-2')
+  })
 })
 
 test.group('Inertia | Assets version', () => {
